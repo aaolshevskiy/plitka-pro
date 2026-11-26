@@ -714,7 +714,7 @@ function floorTiles(){
 }
 /* розкрій: шматки підрізаних плиток розкладаються по цілих плитках з пачки (MaxRects; запил у розмірах шматків уже врахований швом).
    Кожен шматок мусить торкатись заводського краю плитки; одна плитка дає 2, 3, 4… шматки. */
-function packPieces(pieces, c, detail){
+function packPieces(pieces, c){
   const TW = c.tw, TH = c.th, K = 0, E = .01, bins = [];
   const fits = (fr, w, h) => w <= fr.w + E && h <= fr.h + E;
   const edge = (x, y, a, b) => x <= E || y <= E || x + a >= TW - E || y + b >= TH - E;
@@ -745,27 +745,45 @@ function packPieces(pieces, c, detail){
     return best;
   };
   const list = pieces.slice().sort((p, q) => q[0] * q[1] - p[0] * p[1]);
-  for (const [a, b, src] of list){
+  for (const [a, b] of list){
     let done = false;
-    for (const bin of bins){ const p = place(bin.fr, a, b); if (p){ bin.fr = cut(bin.fr, p.r); bin.items.push({src, a:a * b}); done = true; break; } }
+    for (const bin of bins){ const p = place(bin.fr, a, b); if (p){ bin.fr = cut(bin.fr, p.r); done = true; break; } }
     if (!done){
-      const bin = {fr:[{x:0, y:0, w:TW + K, h:TH + K}], items:[]}; bins.push(bin);
+      const bin = {fr:[{x:0, y:0, w:TW + K, h:TH + K}]}; bins.push(bin);
       const p = place(bin.fr, a, b);
       bin.fr = p ? cut(bin.fr, p.r) : [];
-      bin.items.push({src, a:a * b});
     }
   }
-  return detail ? bins : bins.length;
+  return bins.length;
+}
+/* підрізану плитку ділимо лише навпіл або на 4 частини (тоді кожен шматок має заводський край):
+   шматок займає 1/4 плитки, 1/2 або цілу. Типи половинок: V — вузька смуга на всю висоту, H — на всю ширину. */
+const fq = x => String(Math.round(x * 100) / 100).replace('.', ',');
+function fracOf(w, h, c){
+  const TW = c.tw, TH = c.th, E = .5, fit = (a, b, sw, sh) => (a <= sw + E && b <= sh + E) || (b <= sw + E && a <= sh + E);
+  if (fit(w, h, TW / 2, TH / 2)) return {f:.25};
+  const v = fit(w, h, TW / 2, TH), hh = fit(w, h, TW, TH / 2);
+  return v || hh ? {f:.5, v, h:hh} : {f:1};
+}
+function fracBins(pieces, c){
+  let whole = 0, nV = 0, nH = 0, nX = 0, nQ = 0;
+  for (const p of pieces){ const r = fracOf(p[0], p[1], c); if (r.f === 1) whole++; else if (r.f === .25) nQ++; else if (r.v && r.h) nX++; else if (r.v) nV++; else nH++; }
+  let bins = whole, slots = 0;
+  bins += nV >> 1; if (nV & 1){ bins++; slots++; }
+  bins += nH >> 1; if (nH & 1){ bins++; slots++; }
+  const u = Math.min(nX, slots); slots -= u; nX -= u; bins += nX >> 1; if (nX & 1){ bins++; slots++; }
+  nQ = Math.max(0, nQ - slots * 2); bins += Math.ceil(nQ / 4);
+  return bins;
 }
 function packTiles(tiles, c){
-  let full = 0, cutN = 0, loose = 0; const pieces = [];
+  let full = 0, cutN = 0, loose = 0, fr = 0; const pieces = [];
   for (const t of tiles){
     if (t.full){ full++; continue; }
     cutN++;
     if (t.poly || !(t.lw > 0)){ loose++; continue; }
-    pieces.push([t.lw, t.lh]);
+    pieces.push([t.lw, t.lh]); fr += fracOf(t.lw, t.lh, c).f;
   }
-  const open = packPieces(pieces, c) + loose;
+  const open = fr + loose;
   return {full, cut:cutN, open, n:full + open, pieces, loose};
 }
 let STAT = null;
@@ -939,8 +957,8 @@ function boxStat(b){
   return out;
 }
 function statAll(){
-  const per = S.tiles.map(() => ({full:0, cut:0, bins:0, area:0, miter:0, narrow:0})), pool = S.tiles.map(() => ({pieces:[], loose:0, lsrc:[]})), surf = {}, surfB = {}, sh = {};
-  const feed = (k, pk, src) => { for (const p of pk.pieces) pool[k].pieces.push([p[0], p[1], src]); pool[k].loose += pk.loose; for (let i = 0; i < pk.loose; i++) pool[k].lsrc.push(src); };
+  const per = S.tiles.map(() => ({full:0, cut:0, bins:0, area:0, miter:0, narrow:0})), pool = S.tiles.map(() => ({pieces:[], loose:0})), surf = {}, surfB = {};
+  const feed = (k, pk) => { for (const p of pk.pieces) pool[k].pieces.push(p); pool[k].loose += pk.loose; };
   if (S.pts.length >= 3){
     const add = sel => {
       const sf = sel < 0 ? S.floor : S.walls[sel], c = cfg(sf);
@@ -949,12 +967,12 @@ function statAll(){
       else for (const r of wallCovers(sel)) a -= (r.poly ? Math.abs(area(r.poly)) : (r.u1 - r.u0) * (r.v1 - r.v0)) / 1e6;
       if (!valid(c)) return;
       const tl = sel < 0 ? floorTiles() : wallTiles(sel), k = packTiles(tl, c), nr = narrowStat(tl), P = per[sf.tile];
-      P.full += k.full; P.cut += k.cut; feed(sf.tile, k, sel); P.area += Math.max(0, a - nr.area); P.narrow += nr.len;
+      P.full += k.full; P.cut += k.cut; feed(sf.tile, k); P.area += Math.max(0, a - nr.area); P.narrow += nr.len;
       const kk = {full:k.full, open:k.open, n:k.n};
       if (sel >= 0) for (const o of S.walls[sel].ops){
         const rv = revStats(sel, o); if (!rv) continue;
         const ot = o.tile != null ? o.tile : S.walls[sel].tile;
-        per[ot].full += rv.full; per[ot].cut += rv.cut; feed(ot, rv, sel); per[ot].area += rv.area; per[ot].narrow += rv.narrow; per[ot].miter += rv.miter; kk.n += rv.n; kk.full += rv.full;
+        per[ot].full += rv.full; per[ot].cut += rv.cut; feed(ot, rv); per[ot].area += rv.area; per[ot].narrow += rv.narrow; per[ot].miter += rv.miter; kk.n += rv.n; kk.full += rv.full;
       }
       surf[sel] = kk;
     };
@@ -968,19 +986,10 @@ function statAll(){
     }
     S.boxes.forEach((b, bi) => {
       const bs = boxStat(b);
-      for (const pt of bs.parts){ const P = per[pt.tile]; P.full += pt.full; P.cut += pt.cut; feed(pt.tile, pt, 'b' + bi); P.area += pt.area; P.narrow += pt.narrow; }
+      for (const pt of bs.parts){ const P = per[pt.tile]; P.full += pt.full; P.cut += pt.cut; feed(pt.tile, pt); P.area += pt.area; P.narrow += pt.narrow; }
       per[b.tile].miter += bs.miter; surfB[bi] = bs;
     });
-    pool.forEach((pl, k) => {
-      const c = cfg({tile:k, pat:'1', rot:0});
-      if (!valid(c)){ per[k].bins = 0; return; }
-      const bins = packPieces(pl.pieces, c, true);
-      per[k].bins = bins.length + pl.loose;
-      for (const bn of bins){ const tot = bn.items.reduce((q, it) => q + it.a, 0) || 1; for (const it of bn.items) sh[it.src] = (sh[it.src] || 0) + it.a / tot; }
-      for (const src of pl.lsrc) sh[src] = (sh[src] || 0) + 1;
-    });
-    for (const key of Object.keys(surf)) surf[key].share = surf[key].full + (sh[key] || 0);
-    for (const key of Object.keys(surfB)) surfB[key].share = surfB[key].full + (sh['b' + key] || 0);
+    pool.forEach((pl, k) => { const c = cfg({tile:k, pat:'1', rot:0}); per[k].bins = valid(c) ? fracBins(pl.pieces, c) + pl.loose : 0; });
   }
   return {per, surf, surfB};
 }
@@ -1109,8 +1118,8 @@ function select(sel){
 }
 function deselect(){ if (S.none && !ITEM) return; ITEM = null; EDIT = false; S.none = true; syncSet.clear(); renderWallTable(); refreshPanel(); redraw(); }
 function changed(){
-  STAT = null; scheduleSave(); scheduleSnap(); refreshPanel();
-  const A = getStat(); updateTableStats(A); updateTileStats(A);
+  scheduleSave(); scheduleSnap(); refreshPanel();
+  STAT = null; const A = getStat(); updateTableStats(A); updateTileStats(A);
   redraw();
 }
 function fullRefresh(fit){
@@ -1535,7 +1544,7 @@ function drawUnfoldPanels(L, s, X, Y){
     if (g.hole){ ctx.setLineDash([4, 3]); ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(255,255,255,.4)'; ctx.strokeRect(X(g.x + g.hole.x), Y(vt - g.hole.y), g.hole.W * s, g.hole.H * s); ctx.setLineDash([]); }
     const cx = X(g.x + g.W / 2);
     haloText(g.label, cx, Y(vt) - (U.mk ? 30 : 12), '#aeaeb2', `11px ${FONT}`);
-    const n = U.mk ? 0 : g.ref.k === 'op' ? (revStats(g.ref.w, S.walls[g.ref.w].ops[g.ref.i]) || {tiles:0}).tiles : (getStat().surfB[g.ref.i] || {share:0}).share;
+    const n = U.mk ? 0 : g.ref.k === 'op' ? (revStats(g.ref.w, S.walls[g.ref.w].ops[g.ref.i]) || {tiles:0}).tiles : boxStat(S.boxes[g.ref.i]).n;
     if (n) haloText(fq(n) + ' шт', cx, Y(vt - g.H) + 15, '#d1d1d6', `500 12px ${FONT}`);
   }
 }
@@ -1546,7 +1555,7 @@ function drawUnfold(){
   const fmap = (x, y) => [X(L.fx + x - L.b.x0), Y(-(L.fgap + y - L.b.y0))];
   renderFloor(fmap, s, {outline:true, poly:true});
   S.walls.forEach((_, i) => renderWall(i, (u, v) => [X(L.xs[i] + u), Y(v)], s, {badge:true}));
-  const A = getStat(), lab = (k, x, y) => { if (k && !U.mk) haloText(fq(k.share) + ' шт', x, y, '#d1d1d6', `500 13px ${FONT}`); };
+  const A = getStat(), lab = (k, x, y) => { if (k && !U.mk) haloText(fq(k.n) + ' шт', x, y, '#d1d1d6', `500 13px ${FONT}`); };
   S.walls.forEach((_, i) => lab(A.surf[i], X(L.xs[i] + wallGeom(i).L / 2), Y(0) + 20));
   lab(A.surf[-1], X(L.bw / 2), Y(-(L.fgap + L.bh)) + 22);
   drawUnfoldPanels(L, s, X, Y);
@@ -1990,10 +1999,10 @@ function refreshPanel(){
     }
     if (isBx || isOp){
       const bs = isBx ? boxStat(it) : revStats(ITEM.w, it);
-      if (bs && valid(c)){ html = row('Цілих', bs.full) + row('Підрізаних', bs.cut) + row('З пачки · +10%', isBx ? (sb => `${fq(sb.share)} · ${fq(sb.share * 1.1)}`)(getStat().surfB[ITEM.i] || {share:bs.n}) : `${bs.n} · ${Math.ceil(bs.n * 1.1)}`) + row('Запил 45°', bs.miter.toFixed(2) + ' м.п.'); if (bs.narrow > 0) html += row('Вузькі', bs.narrow.toFixed(2) + ' м.п.'); }
+      if (bs && valid(c)){ html = row('Цілих', bs.full) + row('Підрізаних', bs.cut) + row('З пачки · +10%', `${fq(bs.n)} · ${fq(bs.n * 1.1)}`) + row('Запил 45°', bs.miter.toFixed(2) + ' м.п.'); if (bs.narrow > 0) html += row('Вузькі', bs.narrow.toFixed(2) + ' м.п.'); }
     } else if (valid(c)){
       const tiles = fl ? floorTiles() : wallTiles(S.sel), pk = packTiles(tiles, c), nr = narrowStat(tiles);
-      html = row('Цілих', pk.full) + row('Підрізаних', pk.cut) + row('З пачки · +10%', (sf2 => `${fq(sf2.share)} · ${fq(sf2.share * 1.1)}`)(getStat().surf[fl ? -1 : S.sel] || {share:pk.n}));
+      html = row('Цілих', pk.full) + row('Підрізаних', pk.cut) + row('З пачки · +10%', `${fq(pk.n)} · ${fq(pk.n * 1.1)}`);
       if (!fl){ const m = wallMiter(S.sel); if (m > 0) html += row('Запил 45°', m.toFixed(2) + ' м.п.'); }
       if (nr.len > 0) html += row('Вузькі', nr.len.toFixed(2) + ' м.п.');
     }
@@ -2068,9 +2077,8 @@ function renderWallTable(){
   });
   updateTableStats(getStat());
 }
-const fq = x => String(Math.round(x * 10) / 10).replace('.', ',');
 function updateTableStats(A){
-  S.walls.forEach((w, i) => { const el = $('#st' + i); if (el){ const k = A.surf[i]; el.textContent = k ? `${k.full}+${fq(k.share - k.full)}` : '—'; } });
+  S.walls.forEach((w, i) => { const el = $('#st' + i); if (el){ const k = A.surf[i]; el.textContent = k ? `${k.full}+${fq(k.open)}` : '—'; } });
 }
 
 /* ---- проєкти ---- */
